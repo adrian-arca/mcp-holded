@@ -1,7 +1,9 @@
 #!/usr/bin/env node
 
+import express, { Request, Response, NextFunction } from 'express';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
+import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 
 import { RateLimiter } from './utils/rate-limiter.js';
@@ -21,7 +23,7 @@ import { getRemittanceTools } from './tools/remittances.js';
 import { getServiceTools } from './tools/services.js';
 import { getWarehouseTools } from './tools/warehouses.js';
 
-// Initialize multi-tenancy support
+// Shared state across requests
 const tenantConfigs = loadTenantConfigs();
 validateTenantConfigs(tenantConfigs);
 
@@ -30,27 +32,16 @@ for (const config of tenantConfigs) {
   tenantManager.registerTenant(config);
 }
 
-// Get default client for tools registration (backward compatibility)
-const defaultTenant = tenantManager.getDefaultTenant();
-if (!defaultTenant) {
-  console.error('Error: No default tenant available');
-  process.exit(1);
-}
-const client = defaultTenant.client;
-
-// Initialize rate limiter with per-tool configuration
 const rateLimiter = new RateLimiter({
-  maxRequests: 100, // Default: 100 requests per minute
-  windowMs: 60000, // 1 minute window
+  maxRequests: 100,
+  windowMs: 60000,
   toolLimits: {
-    // Stricter limits for destructive operations
     create_document: { maxRequests: 20, windowMs: 60000 },
     delete_document: { maxRequests: 10, windowMs: 60000 },
     create_contact: { maxRequests: 20, windowMs: 60000 },
     delete_contact: { maxRequests: 10, windowMs: 60000 },
     update_contact: { maxRequests: 30, windowMs: 60000 },
     update_document: { maxRequests: 30, windowMs: 60000 },
-    // More lenient for read operations
     list_contacts: { maxRequests: 200, windowMs: 60000 },
     list_documents: { maxRequests: 200, windowMs: 60000 },
     get_contact: { maxRequests: 200, windowMs: 60000 },
@@ -58,160 +49,183 @@ const rateLimiter = new RateLimiter({
   },
 });
 
-// Collect all tools
-const allTools = {
-  ...getDocumentTools(client),
-  ...getContactTools(client),
-  ...getProductTools(client),
-  ...getTreasuryTools(client),
-  ...getExpensesAccountTools(client),
-  ...getNumberingSeriesTools(client),
-  ...getSalesChannelTools(client),
-  ...getPaymentTools(client),
-  ...getTaxTools(client),
-  ...getContactGroupTools(client),
-  ...getRemittanceTools(client),
-  ...getServiceTools(client),
-  ...getWarehouseTools(client),
-};
-
-// Create server
-const server = new Server(
-  {
-    name: 'mcp-holded',
-    version: '1.0.0',
-  },
-  {
-    capabilities: {
-      tools: {},
-    },
+function buildServer(): Server {
+  const defaultTenant = tenantManager.getDefaultTenant();
+  if (!defaultTenant) {
+    console.error('Error: No default tenant available');
+    process.exit(1);
   }
-);
 
-// List available tools
-server.setRequestHandler(ListToolsRequestSchema, async () => {
-  return {
+  const allTools = {
+    ...getDocumentTools(defaultTenant.client),
+    ...getContactTools(defaultTenant.client),
+    ...getProductTools(defaultTenant.client),
+    ...getTreasuryTools(defaultTenant.client),
+    ...getExpensesAccountTools(defaultTenant.client),
+    ...getNumberingSeriesTools(defaultTenant.client),
+    ...getSalesChannelTools(defaultTenant.client),
+    ...getPaymentTools(defaultTenant.client),
+    ...getTaxTools(defaultTenant.client),
+    ...getContactGroupTools(defaultTenant.client),
+    ...getRemittanceTools(defaultTenant.client),
+    ...getServiceTools(defaultTenant.client),
+    ...getWarehouseTools(defaultTenant.client),
+  };
+
+  const server = new Server(
+    { name: 'mcp-holded', version: '1.0.0' },
+    { capabilities: { tools: {} } }
+  );
+
+  server.setRequestHandler(ListToolsRequestSchema, async () => ({
     tools: Object.entries(allTools).map(([name, tool]) => ({
       name,
       description: tool.description,
       inputSchema: tool.inputSchema,
     })),
-  };
-});
+  }));
 
-// Handle tool calls
-server.setRequestHandler(CallToolRequestSchema, async (request) => {
-  const { name, arguments: args } = request.params;
+  server.setRequestHandler(CallToolRequestSchema, async (request) => {
+    const { name, arguments: args } = request.params;
 
-  // Extract tenant ID from request arguments
-  const requestedTenantId = extractTenantId(args);
+    const requestedTenantId = extractTenantId(args);
+    const tenantContext = requestedTenantId
+      ? tenantManager.getTenant(requestedTenantId)
+      : tenantManager.getDefaultTenant();
 
-  // Get tenant context (use requested tenant or default)
-  const tenantContext = requestedTenantId
-    ? tenantManager.getTenant(requestedTenantId)
-    : tenantManager.getDefaultTenant();
+    if (!tenantContext) {
+      const errorMsg = requestedTenantId
+        ? `Tenant '${requestedTenantId}' not found`
+        : 'No default tenant available';
+      return {
+        content: [{ type: 'text', text: JSON.stringify({ error: errorMsg }) }],
+        isError: true,
+      };
+    }
 
-  if (!tenantContext) {
-    const errorMsg = requestedTenantId
-      ? `Tenant '${requestedTenantId}' not found`
-      : 'No default tenant available';
-    return {
-      content: [
-        {
-          type: 'text',
-          text: JSON.stringify({ error: errorMsg }),
-        },
-      ],
-      isError: true,
+    if (!tenantContext.config.enabled) {
+      return {
+        content: [
+          {
+            type: 'text',
+            text: JSON.stringify({
+              error: 'Tenant disabled',
+              message: `Tenant '${tenantContext.tenantId}' is currently disabled`,
+            }),
+          },
+        ],
+        isError: true,
+      };
+    }
+
+    const tenantTools = {
+      ...getDocumentTools(tenantContext.client),
+      ...getContactTools(tenantContext.client),
+      ...getProductTools(tenantContext.client),
+      ...getTreasuryTools(tenantContext.client),
+      ...getExpensesAccountTools(tenantContext.client),
+      ...getNumberingSeriesTools(tenantContext.client),
+      ...getSalesChannelTools(tenantContext.client),
+      ...getPaymentTools(tenantContext.client),
+      ...getTaxTools(tenantContext.client),
+      ...getContactGroupTools(tenantContext.client),
+      ...getRemittanceTools(tenantContext.client),
+      ...getServiceTools(tenantContext.client),
+      ...getWarehouseTools(tenantContext.client),
     };
+
+    const tool = tenantTools[name as keyof typeof tenantTools];
+    if (!tool) {
+      throw new Error(`Unknown tool: ${name}`);
+    }
+
+    const rateLimit = await rateLimiter.checkLimit(name);
+    if (!rateLimit.allowed) {
+      return {
+        content: [
+          {
+            type: 'text',
+            text: JSON.stringify({
+              error: 'Rate limit exceeded',
+              message: `Too many requests for tool '${name}'. Please retry after ${rateLimit.retryAfter} seconds.`,
+              retryAfter: rateLimit.retryAfter,
+              resetTime: rateLimit.resetTime,
+            }),
+          },
+        ],
+        isError: true,
+      };
+    }
+
+    try {
+      const result = await tool.handler(args as never);
+      return { content: [{ type: 'text', text: JSON.stringify(result) }] };
+    } catch (error) {
+      const errorMessage = error instanceof Error ? error.message : String(error);
+      return {
+        content: [{ type: 'text', text: `Error: ${errorMessage}` }],
+        isError: true,
+      };
+    }
+  });
+
+  return server;
+}
+
+async function startHttp(port: number): Promise<void> {
+  const authToken = process.env.MCP_AUTH_TOKEN;
+
+  const app = express();
+  app.use(express.json());
+
+  if (authToken) {
+    app.use('/mcp', (req: Request, res: Response, next: NextFunction) => {
+      const header = req.headers.authorization;
+      if (header !== `Bearer ${authToken}`) {
+        res.status(401).json({ error: 'Unauthorized' });
+        return;
+      }
+      next();
+    });
+  } else {
+    console.error('Warning: MCP_AUTH_TOKEN not set — endpoint is unprotected');
   }
 
-  // Check if tenant is enabled
-  if (!tenantContext.config.enabled) {
-    return {
-      content: [
-        {
-          type: 'text',
-          text: JSON.stringify({
-            error: 'Tenant disabled',
-            message: `Tenant '${tenantContext.tenantId}' is currently disabled`,
-          }),
-        },
-      ],
-      isError: true,
-    };
-  }
+  app.all('/mcp', async (req: Request, res: Response) => {
+    const server = buildServer();
+    const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
+    await server.connect(transport);
+    try {
+      await transport.handleRequest(req, res, req.body);
+    } finally {
+      await server.close();
+    }
+  });
 
-  // Get tools with tenant-specific client
-  const tenantTools = {
-    ...getDocumentTools(tenantContext.client),
-    ...getContactTools(tenantContext.client),
-    ...getProductTools(tenantContext.client),
-    ...getTreasuryTools(tenantContext.client),
-    ...getExpensesAccountTools(tenantContext.client),
-    ...getNumberingSeriesTools(tenantContext.client),
-    ...getSalesChannelTools(tenantContext.client),
-    ...getPaymentTools(tenantContext.client),
-    ...getTaxTools(tenantContext.client),
-    ...getContactGroupTools(tenantContext.client),
-    ...getRemittanceTools(tenantContext.client),
-    ...getServiceTools(tenantContext.client),
-    ...getWarehouseTools(tenantContext.client),
-  };
+  app.get('/health', (_req: Request, res: Response) => {
+    res.json({ status: 'ok' });
+  });
 
-  const tool = tenantTools[name as keyof typeof tenantTools];
-  if (!tool) {
-    throw new Error(`Unknown tool: ${name}`);
-  }
+  app.listen(port, '0.0.0.0', () => {
+    console.error(`Holded MCP Server running on HTTP :${port}`);
+    console.error(`MCP endpoint: http://0.0.0.0:${port}/mcp`);
+  });
+}
 
-  // Check rate limit before executing tool
-  const rateLimit = await rateLimiter.checkLimit(name);
-  if (!rateLimit.allowed) {
-    return {
-      content: [
-        {
-          type: 'text',
-          text: JSON.stringify({
-            error: 'Rate limit exceeded',
-            message: `Too many requests for tool '${name}'. Please retry after ${rateLimit.retryAfter} seconds.`,
-            retryAfter: rateLimit.retryAfter,
-            resetTime: rateLimit.resetTime,
-          }),
-        },
-      ],
-      isError: true,
-    };
-  }
-
-  try {
-    const result = await tool.handler(args as never);
-    return {
-      content: [
-        {
-          type: 'text',
-          text: JSON.stringify(result),
-        },
-      ],
-    };
-  } catch (error) {
-    const errorMessage = error instanceof Error ? error.message : String(error);
-    return {
-      content: [
-        {
-          type: 'text',
-          text: `Error: ${errorMessage}`,
-        },
-      ],
-      isError: true,
-    };
-  }
-});
-
-// Start server
-async function main() {
+async function startStdio(): Promise<void> {
+  const server = buildServer();
   const transport = new StdioServerTransport();
   await server.connect(transport);
   console.error('Holded MCP Server running on stdio');
+}
+
+async function main(): Promise<void> {
+  const port = process.env.PORT ? parseInt(process.env.PORT, 10) : undefined;
+  if (port) {
+    await startHttp(port);
+  } else {
+    await startStdio();
+  }
 }
 
 main().catch((error) => {
